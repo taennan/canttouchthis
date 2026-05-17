@@ -1,0 +1,13 @@
+[package]
+name = "canttouchthis"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+age = { version = "0.11.3", features = ["armor"] }
+chrono = { version = "0.4.44", features = ["serde"] }
+clap = { version = "4.6.1", features = ["derive"] }
+rand = { version = "0.10.1", features = ["thread_rng"] }
+rpassword = "7.5.2"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
