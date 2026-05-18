@@ -12,7 +12,7 @@
 //! ctt list --dir <path/to/vault/dir>
 //!
 //! # Read secrets
-//! ctt read --name <secret-name-a> --name <secret-name-b> --dir <path/to/vault/dir> [--long]
+//! ctt read --name <secret-name-a> --name <secret-name-b> --dir <path/to/vault/dir> [--long] [--clipboard]
 //!
 //! # Write secrets
 //! ctt write --name <secret-name> --value <secret-value> --dir <path/to/vault/dir>
@@ -21,11 +21,10 @@
 use age::secrecy::SecretString;
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
-use rand::distr::Alphanumeric;
+use rand::distr::{Alphanumeric, SampleString};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -37,6 +36,8 @@ const MANIFEST_FILENAME: &str = "ctt-manifest";
 /// Metadata stored in the manifest for each secret.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SecretMeta {
+    /// Random filename used on disk — intentionally unrelated to the secret's name.
+    filename: String,
     /// The auto-generated passphrase used to encrypt this secret's file.
     passphrase: String,
     created: DateTime<Utc>,
@@ -68,6 +69,8 @@ impl Manifest {
 pub struct Secret {
     pub name: String,
     pub value: String,
+    pub created: DateTime<Utc>,
+    pub accessed: DateTime<Utc>,
 }
 
 // ─── Error type ───────────────────────────────────────────────────────────────
@@ -109,43 +112,34 @@ impl From<std::io::Error> for Error {
 
 // ─── Encryption helpers ───────────────────────────────────────────────────────
 
-/// Encrypt `plaintext` with `passphrase` and return armored (ASCII) ciphertext bytes.
+/// Encrypt `plaintext` with `passphrase` and return binary ciphertext bytes.
 fn encrypt(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>, Error> {
-    let secret_string = SecretString::new(passphrase.to_owned());
-    let recipient = age::scrypt::Recipient::new(secret_string);
-    let ciphertext =
-        age::encrypt(&recipient, plaintext).map_err(|err| Error::Encrypt(err.to_string()))?;
-    Ok(ciphertext)
+    let secret = SecretString::from(passphrase.to_owned());
+    let recipient = age::scrypt::Recipient::new(secret);
+    age::encrypt(&recipient, plaintext).map_err(|e| Error::Encrypt(e.to_string()))
 }
 
-/// Decrypt `ciphertext` (armored) with `passphrase` and return the plaintext bytes.
+/// Decrypt `ciphertext` with `passphrase` and return the plaintext bytes.
 fn decrypt(ciphertext: &[u8], passphrase: &str) -> Result<Vec<u8>, Error> {
-    let secret_string = SecretString::new(passphrase.to_owned());
-    let identity = age::scrypt::Identity::new(secret_string);
-    let plaintext =
-        age::decrypt(&identity, ciphertext).map_err(|err| Error::Encrypt(err.to_string()))?;
-    Ok(plaintext)
+    let secret = SecretString::from(passphrase.to_owned());
+    let identity = age::scrypt::Identity::new(secret);
+    age::decrypt(&identity, ciphertext).map_err(|e| match e {
+        age::DecryptError::DecryptionFailed => Error::WrongPassphrase,
+        other => Error::Decrypt(other.to_string()),
+    })
 }
 
 // ─── Passphrase generation ────────────────────────────────────────────────────
 
-/// Generate a random alphanumeric passphrase of `len` characters.
-fn generate_passphrase(len: usize) -> String {
-    rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(len)
-        .map(char::from)
-        .collect()
+/// Generate a random alphanumeric string of `len` characters.
+fn generate_random_string(len: usize) -> String {
+    Alphanumeric.sample_string(&mut rand::rng(), len)
 }
 
 // ─── Vault paths ──────────────────────────────────────────────────────────────
 
 fn manifest_path<P: AsRef<Path>>(vault_dir: P) -> PathBuf {
     vault_dir.as_ref().join(MANIFEST_FILENAME)
-}
-
-fn secret_file_path<P: AsRef<Path>>(vault_dir: P, name: &str) -> PathBuf {
-    vault_dir.as_ref().join(name)
 }
 
 // ─── Core vault operations ────────────────────────────────────────────────────
@@ -246,17 +240,21 @@ where
             .get_mut(name)
             .ok_or_else(|| Error::SecretNotFound(name.clone()))?;
 
-        let secret_path = secret_file_path(vault_dir, name);
+        let secret_path = vault_dir.join(&meta.filename);
         let ciphertext = std::fs::read(&secret_path)?;
         let plaintext = decrypt(&ciphertext, &meta.passphrase)?;
         let value = String::from_utf8(plaintext)
             .map_err(|_| Error::InvalidManifest("secret is not valid UTF-8".into()))?;
 
+        let created = meta.created;
+        let accessed = meta.accessed;
         meta.accessed = now;
 
         results.push(Secret {
             name: name.clone(),
             value,
+            created,
+            accessed,
         });
     }
 
@@ -279,16 +277,25 @@ where
     let now = Utc::now();
 
     // Generate a new per-secret passphrase (rotate on every write for forward-secrecy).
-    let secret_passphrase = generate_passphrase(32);
+    let secret_passphrase = generate_random_string(32);
+
+    // Preserve the existing filename when overwriting so the inode doesn't shift;
+    // generate a fresh random one for brand-new secrets.
+    let existing = manifest.secrets.get(name).cloned();
+    let filename = existing
+        .as_ref()
+        .map(|m| m.filename.clone())
+        .unwrap_or_else(|| generate_random_string(16));
 
     let ciphertext = encrypt(value.as_bytes(), &secret_passphrase)?;
-    std::fs::write(secret_file_path(vault_dir, name), ciphertext)?;
+    std::fs::write(vault_dir.join(&filename), ciphertext)?;
 
-    let created = manifest.secrets.get(name).map(|m| m.created).unwrap_or(now);
+    let created = existing.as_ref().map(|m| m.created).unwrap_or(now);
 
     manifest.secrets.insert(
         name.to_string(),
         SecretMeta {
+            filename,
             passphrase: secret_passphrase,
             created,
             accessed: now,
@@ -334,48 +341,43 @@ enum Command {
     /// Create a new vault directory with an empty encrypted manifest.
     New {
         /// Path to the vault directory.
-        #[arg(long)]
+        #[arg(short, long)]
         dir: PathBuf,
-
         /// Master passphrase for the vault (will prompt if omitted).
-        #[arg(long)]
+        #[arg(short, long)]
         passphrase: Option<String>,
     },
 
     /// List the names of all secrets stored in the vault.
     List {
         /// Path to the vault directory.
-        #[arg(long)]
+        #[arg(short, long)]
         dir: PathBuf,
     },
 
     /// Read one or more secrets from the vault.
     Read {
         /// Name(s) of the secret(s) to read (repeatable: --name a --name b).
-        #[arg(long = "name", required = true)]
+        #[arg(short, long = "name", required = true)]
         names: Vec<String>,
-
         /// Path to the vault directory.
-        #[arg(long)]
+        #[arg(short, long)]
         dir: PathBuf,
-
         /// Show full metadata (created / last-accessed timestamps).
-        #[arg(long)]
+        #[arg(short, long)]
         long: bool,
     },
 
     /// Write (create or overwrite) a secret in the vault.
     Write {
         /// Name of the secret.
-        #[arg(long)]
+        #[arg(short, long)]
         name: String,
-
         /// Value of the secret.
-        #[arg(long)]
+        #[arg(short, long)]
         value: String,
-
         /// Path to the vault directory.
-        #[arg(long)]
+        #[arg(short, long)]
         dir: PathBuf,
     },
 }
@@ -406,12 +408,14 @@ fn run(cli: Cli) -> Result<(), Error> {
         Command::List { dir } => {
             let pass = prompt_passphrase("Vault passphrase: ")?;
             let names = list_secrets(&dir, &pass)?;
-            if names.is_empty() {
-                println!("(vault is empty)");
-            } else {
-                for name in &names {
-                    println!("{name}");
-                }
+
+            println!(
+                "Vault contains {} secret{}",
+                names.len(),
+                if names.len() != 1 { "s" } else { "" }
+            );
+            for name in &names {
+                println!("{name}");
             }
         }
 
@@ -423,6 +427,14 @@ fn run(cli: Cli) -> Result<(), Error> {
                 if long {
                     println!("Name   : {}", secret.name);
                     println!("Value  : {}", secret.value);
+                    println!(
+                        "Created: {}",
+                        secret.created.format("%Y-%m-%d %H:%M:%S UTC")
+                    );
+                    println!(
+                        "Accessed: {}",
+                        secret.accessed.format("%Y-%m-%d %H:%M:%S UTC")
+                    );
                     println!();
                 } else {
                     println!("{}: {}", secret.name, secret.value);
