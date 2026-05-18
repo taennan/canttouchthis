@@ -11,14 +11,21 @@
 //! # List names of secrets in vault
 //! ctt list --dir <path/to/vault/dir>
 //!
-//! # Read secrets
-//! ctt read --name <secret-name-a> --name <secret-name-b> --dir <path/to/vault/dir> [--long] [--clipboard]
+//! # Output secrets to stdout
+//! ctt read --name <secret-name-a> --name <secret-name-b> --dir <path/to/vault/dir> [--long]
+//!
+//! # Copy secret to clipboard
+//! ctt copy --name <secret-name> --dir <path/to/vault/dir>
 //!
 //! # Write secrets
 //! ctt write --name <secret-name> --value <secret-value> --dir <path/to/vault/dir>
+//!
+//! # Delete secrets
+//! ctt delete --name <secret-name-a> --name <secret-name-b> --dir <path/to/vault/dir>
 //! ```
 
 use age::secrecy::SecretString;
+use arboard::Clipboard;
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use rand::distr::{Alphanumeric, SampleString};
@@ -86,6 +93,7 @@ pub enum Error {
     Io(std::io::Error),
     Encrypt(String),
     Decrypt(String),
+    Clipboard(String),
 }
 
 impl fmt::Display for Error {
@@ -100,6 +108,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "IO error: {e}"),
             Error::Encrypt(e) => write!(f, "Encryption error: {e}"),
             Error::Decrypt(e) => write!(f, "Decryption error: {e}"),
+            Error::Clipboard(e) => write!(f, "Clipboard error: {e}"),
         }
     }
 }
@@ -307,6 +316,53 @@ where
     Ok(())
 }
 
+/// Delete one or more named secrets from the vault.
+///
+/// Removes both the encrypted file on disk and the entry from the manifest.
+fn delete_secrets<P>(vault_dir: P, names: &[String], passphrase: &str) -> Result<(), Error>
+where
+    P: AsRef<Path>,
+{
+    let vault_dir = vault_dir.as_ref();
+    let mut manifest = open_manifest(vault_dir, passphrase)?;
+
+    for name in names {
+        let meta = manifest
+            .secrets
+            .remove(name)
+            .ok_or_else(|| Error::SecretNotFound(name.clone()))?;
+
+        let secret_path = vault_dir.join(&meta.filename);
+        // Ignore a missing file — the manifest entry is the source of truth.
+        if secret_path.exists() {
+            std::fs::remove_file(&secret_path)?;
+        }
+    }
+
+    manifest.accessed = Utc::now();
+    write_manifest(vault_dir, &manifest, passphrase)?;
+    Ok(())
+}
+
+/// Decrypt a single secret and place its value on the system clipboard.
+///
+/// Updates the `accessed` timestamp in the manifest.
+fn copy_secret_to_clipboard<P>(vault_dir: P, name: &str, passphrase: &str) -> Result<(), Error>
+where
+    P: AsRef<Path>,
+{
+    // read_secrets handles manifest open, decrypt, and timestamp update.
+    let secrets = read_secrets(vault_dir, &[name.to_string()], passphrase)?;
+    let secret = &secrets[0];
+
+    let mut clipboard = Clipboard::new().map_err(|e| Error::Clipboard(e.to_string()))?;
+    clipboard
+        .set_text(&secret.value)
+        .map_err(|e| Error::Clipboard(e.to_string()))?;
+
+    Ok(())
+}
+
 // ─── Passphrase prompting ─────────────────────────────────────────────────────
 
 fn prompt_passphrase(prompt: &str) -> Result<String, Error> {
@@ -347,14 +403,12 @@ enum Command {
         #[arg(short, long)]
         passphrase: Option<String>,
     },
-
     /// List the names of all secrets stored in the vault.
     List {
         /// Path to the vault directory.
         #[arg(short, long)]
         dir: PathBuf,
     },
-
     /// Read one or more secrets from the vault.
     Read {
         /// Name(s) of the secret(s) to read (repeatable: --name a --name b).
@@ -367,7 +421,15 @@ enum Command {
         #[arg(short, long)]
         long: bool,
     },
-
+    /// Copy a single secret's value to the system clipboard.
+    Copy {
+        /// Name of the secret to copy.
+        #[arg(short, long)]
+        name: String,
+        /// Path to the vault directory.
+        #[arg(short, long)]
+        dir: PathBuf,
+    },
     /// Write (create or overwrite) a secret in the vault.
     Write {
         /// Name of the secret.
@@ -376,6 +438,15 @@ enum Command {
         /// Value of the secret.
         #[arg(short, long)]
         value: String,
+        /// Path to the vault directory.
+        #[arg(short, long)]
+        dir: PathBuf,
+    },
+    /// Delete one or more secrets from the vault.
+    Delete {
+        /// Name(s) of the secret(s) to delete (repeatable: --name a --name b).
+        #[arg(short, long = "name", required = true)]
+        names: Vec<String>,
         /// Path to the vault directory.
         #[arg(short, long)]
         dir: PathBuf,
@@ -403,7 +474,6 @@ fn run(cli: Cli) -> Result<(), Error> {
             };
             create_vault(&dir, &pass)?;
         }
-
         // ── list ─────────────────────────────────────────────────────────────
         Command::List { dir } => {
             let pass = prompt_passphrase("Vault passphrase: ")?;
@@ -418,7 +488,6 @@ fn run(cli: Cli) -> Result<(), Error> {
                 println!("{name}");
             }
         }
-
         // ── read ─────────────────────────────────────────────────────────────
         Command::Read { names, dir, long } => {
             let pass = prompt_passphrase("Vault passphrase: ")?;
@@ -441,12 +510,27 @@ fn run(cli: Cli) -> Result<(), Error> {
                 }
             }
         }
-
+        // ── copy ─────────────────────────────────────────────────────────────
+        Command::Copy { name, dir } => {
+            let pass = prompt_passphrase("Vault passphrase: ")?;
+            copy_secret_to_clipboard(&dir, &name, &pass)?;
+            println!("Secret '{name}' copied to clipboard.");
+        }
         // ── write ─────────────────────────────────────────────────────────────
         Command::Write { name, value, dir } => {
             let pass = prompt_passphrase("Vault passphrase: ")?;
             write_secret(&dir, &name, &value, &pass)?;
             println!("Secret '{name}' written.");
+        }
+        // ── delete ────────────────────────────────────────────────────────────
+        Command::Delete { names, dir } => {
+            let pass = prompt_passphrase("Vault passphrase: ")?;
+            delete_secrets(&dir, &names, &pass)?;
+            println!(
+                "Deleted {} secret{}.",
+                names.len(),
+                if names.len() == 1 { "" } else { "s" }
+            );
         }
     }
 

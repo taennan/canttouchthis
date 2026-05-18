@@ -3,7 +3,12 @@ name = "canttouchthis"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "ctt"
+path = "src/main.rs"
+
 [dependencies]
+arboard = "3.6.1"
 age = { version = "0.11.3" }
 chrono = { version = "0.4.44", features = ["serde"] }
 clap = { version = "4.6.1", features = ["derive"] }
