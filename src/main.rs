@@ -90,7 +90,7 @@ pub enum Error {
     InvalidManifest(String),
     SecretNotFound(String),
     WrongPassphrase,
-    Io(std::io::Error),
+    Io(String),
     Encrypt(String),
     Decrypt(String),
     Clipboard(String),
@@ -115,7 +115,7 @@ impl fmt::Display for Error {
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        Error::Io(e)
+        Error::Io(e.to_string())
     }
 }
 
@@ -153,6 +153,32 @@ fn manifest_path<P: AsRef<Path>>(vault_dir: P) -> PathBuf {
 
 // ─── Core vault operations ────────────────────────────────────────────────────
 
+fn check_vault_exists<P>(path: P) -> Result<(), Error>
+where
+    P: AsRef<Path>,
+{
+    let path = path.as_ref();
+    if !path.exists() {
+        return Ok(());
+    }
+
+    // Allow the directory to exist but require it to be empty.
+    let has_manifest = path
+        .read_dir()
+        .map_err(|err| Error::Io(err.to_string()))?
+        .map(|entry| match entry {
+            Ok(entry) => Ok(entry.file_name() == MANIFEST_FILENAME),
+            Err(err) => Err(Error::Io(err.to_string())),
+        })
+        .any(|value| value.is_ok_and(|v| v));
+
+    if has_manifest {
+        Err(Error::VaultAlreadyExists(path.to_path_buf()))
+    } else {
+        Ok(())
+    }
+}
+
 /// Create a new, empty vault at `path`.
 ///
 /// - Creates the directory (error if it already exists and is non-empty).
@@ -164,19 +190,7 @@ where
 {
     let path = path.as_ref();
 
-    if path.exists() {
-        // Allow the directory to exist but require it to be empty.
-        let is_empty = path
-            .read_dir()
-            .map(|mut d| d.next().is_none())
-            .unwrap_or(false);
-        if !is_empty {
-            return Err(Error::VaultAlreadyExists(path.to_path_buf()));
-        }
-    } else {
-        std::fs::create_dir_all(path)?;
-    }
-
+    //std::fs::create_dir_all(path)?;
     let manifest = Manifest::new();
     write_manifest(path, &manifest, passphrase)?;
 
@@ -366,7 +380,7 @@ where
 // ─── Passphrase prompting ─────────────────────────────────────────────────────
 
 fn prompt_passphrase(prompt: &str) -> Result<String, Error> {
-    rpassword::prompt_password(prompt).map_err(Error::Io)
+    rpassword::prompt_password(prompt).map_err(|error| Error::Io(error.to_string()))
 }
 
 fn prompt_new_passphrase() -> Result<String, Error> {
@@ -468,6 +482,7 @@ fn run(cli: Cli) -> Result<(), Error> {
     match cli.command {
         // ── new ──────────────────────────────────────────────────────────────
         Command::New { dir, passphrase } => {
+            check_vault_exists(&dir)?;
             let pass = match passphrase {
                 Some(p) => p,
                 None => prompt_new_passphrase()?,
